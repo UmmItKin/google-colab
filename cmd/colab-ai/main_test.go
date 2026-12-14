@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +20,57 @@ func TestReorderFlags(t *testing.T) {
 	want := []string{"--gpu", "L4", "--oneshot", "-o", "out.md", "demo.mp4"}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestSplitKnownFlagsAndLLMResumeForwarding(t *testing.T) {
+	vf := map[string]bool{"gpu": true, "session": true, "model-url": true, "ctx": true}
+	bf := map[string]bool{"oneshot": true, "drive": true}
+	known, rest := splitKnownFlags([]string{"--resume", "abc", "--gpu", "L4", "--oneshot"}, vf, bf)
+	if strings.Join(known, " ") != "--gpu L4 --oneshot" {
+		t.Fatalf("known = %v", known)
+	}
+	if strings.Join(rest, " ") != "--resume abc" {
+		t.Fatalf("rest = %v", rest)
+	}
+
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(tmp, "events")
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/usr/bin/env bash\necho \"CLAUDE:$*\" >> \""+logFile+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "colab"), []byte("#!/usr/bin/env bash\necho \"COLAB:$*\" >> \""+logFile+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	confPath := filepath.Join(tmp, "config.env")
+	confBody := "ANTHROPIC_BASE_URL=" + srv.URL + "\nANTHROPIC_MODEL=defiant-fable\nCLOUDFLARE_TUNNEL_TOKEN=tok\n"
+	if err := os.WriteFile(confPath, []byte(confBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COLAB_AI_CONFIG", confPath)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	var out bytes.Buffer
+	bar := &ui.Bar{Out: &out, IsTTY: false}
+	runner := &colab.Runner{ColabBin: filepath.Join(binDir, "colab"), Bar: bar, HTTPClient: srv.Client(), Stdout: &out, Stderr: &out}
+
+	if err := dispatch(context.Background(), []string{"llm", "--resume", "--gpu", "L4", "--oneshot"}, runner, bar); err != nil {
+		t.Fatalf("dispatch llm --oneshot --resume failed: %v", err)
+	}
+	evBytes, _ := os.ReadFile(logFile)
+	ev := string(evBytes)
+	if !strings.Contains(ev, "CLAUDE:--resume") || !strings.Contains(ev, "COLAB:stop -s llm") {
+		t.Fatalf("unexpected events:\n%s", ev)
 	}
 }
 

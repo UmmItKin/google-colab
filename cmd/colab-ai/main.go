@@ -70,7 +70,7 @@ func dispatch(ctx context.Context, args []string, runner *colab.Runner, bar *ui.
 
 func printUsage() {
 	fmt.Fprintln(os.Stderr, `Usage:
-  colab-ai llm [--gpu T4|L4|G4|H100|A100] [--session llm] [--model-url URL] [--ctx 65536] [--oneshot] [--drive]
+  colab-ai llm [--gpu T4|L4|G4|H100|A100] [--session llm] [--model-url URL] [--ctx 65536] [--oneshot] [--drive] [claude flags...]
   colab-ai claude [https://...] [claude args...]
   colab-ai video <file|url> [--gpu T4|L4|G4|H100|A100] [--session video] [--model-url URL] [--mmproj-url URL] [--whisper turbo] [--lang "..."] [-o output/name.transcript.md] [--oneshot] [--drive]
   colab-ai stop [--session llm] [--all]
@@ -85,9 +85,15 @@ func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Ba
 	ctxSize := fs.String("ctx", "", "Override llama-server context size")
 	oneshot := fs.Bool("oneshot", false, "Open claude and stop session on exit")
 	drive := fs.Bool("drive", false, "Mount Google Drive cache")
-	valueFlags := map[string]bool{"--gpu": true, "--session": true, "--model-url": true, "--ctx": true}
-	if err := fs.Parse(reorderFlags(args, valueFlags)); err != nil {
+
+	valueFlags := map[string]bool{"gpu": true, "session": true, "model-url": true, "ctx": true}
+	boolFlags := map[string]bool{"oneshot": true, "drive": true, "h": true, "help": true}
+	known, claudeArgs := splitKnownFlags(args, valueFlags, boolFlags)
+	if err := fs.Parse(known); err != nil {
 		return err
+	}
+	if !*oneshot && len(claudeArgs) > 0 {
+		return fmt.Errorf("unknown flags %v (pass --oneshot to forward flags to claude)", claudeArgs)
 	}
 	if err := colab.ValidateGPU(*gpu); err != nil {
 		return err
@@ -134,7 +140,7 @@ func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Ba
 	}
 
 	if *oneshot {
-		return execClaude(ctx, cfg, nil)
+		return execClaude(ctx, cfg, claudeArgs)
 	}
 	bar.OK("Run colab-ai claude", "stop later: colab-ai stop --session "+*session)
 	return nil
@@ -284,6 +290,39 @@ func runInit(bar *ui.Bar) error {
 	}
 	bar.OK("Config already exists: "+path, "")
 	return nil
+}
+
+// splitKnownFlags separates known flags from trailing/unknown args to forward to claude.
+func splitKnownFlags(args []string, valueFlags, boolFlags map[string]bool) (known, rest []string) {
+	known = make([]string, 0, len(args))
+	rest = []string{}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			rest = append(rest, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			rest = append(rest, a)
+			continue
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+		key, _, hasEq := strings.Cut(name, "=")
+		if boolFlags[key] {
+			known = append(known, a)
+			continue
+		}
+		if valueFlags[key] {
+			known = append(known, a)
+			if !hasEq && i+1 < len(args) {
+				i++
+				known = append(known, args[i])
+			}
+			continue
+		}
+		rest = append(rest, a)
+	}
+	return known, rest
 }
 
 // reorderFlags moves flags ahead of positional arguments so stdlib flag parses both orders.
