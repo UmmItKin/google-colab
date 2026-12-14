@@ -1,0 +1,138 @@
+package colab
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/UmmItKin/google-colab/internal/ui"
+)
+
+func writeStubColab(t *testing.T, dir, logFile string) string {
+	t.Helper()
+	bin := filepath.Join(dir, "colab")
+	script := `#!/usr/bin/env bash
+echo "COLAB:$*" >> "` + logFile + `"
+case $1 in
+  sessions|new|upload) exit 0 ;;
+  status) exit 1 ;;
+  exec)
+    cat >/dev/null
+    echo "BAR|50|Working"
+    echo "BAR|99|Finishing"
+    exit 0
+    ;;
+  download)
+    echo "# Transcript" > "$5"
+    exit 0
+    ;;
+  stop) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestValidateGPU(t *testing.T) {
+	for _, good := range []string{"T4", "L4", "G4", "H100", "A100"} {
+		if err := ValidateGPU(good); err != nil {
+			t.Fatalf("ValidateGPU(%s) unexpected error: %v", good, err)
+		}
+	}
+	if err := ValidateGPU("RTX4090"); err == nil {
+		t.Fatal("expected error for invalid GPU")
+	}
+}
+
+func TestChunkedUploadAndStreamExec(t *testing.T) {
+	tmp := t.TempDir()
+	logFile := filepath.Join(tmp, "events.log")
+	colabBin := writeStubColab(t, tmp, logFile)
+
+	videoFile := filepath.Join(tmp, "clip.webm")
+	if err := os.WriteFile(videoFile, bytes.Repeat([]byte("a"), 25), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	r := &Runner{
+		ColabBin: colabBin,
+		Bar:      &ui.Bar{Out: &out, IsTTY: false},
+		Stdout:   &out,
+		Stderr:   &out,
+	}
+
+	ctx := context.Background()
+	if err := r.EnsureSession(ctx, "video", "L4", false); err != nil {
+		t.Fatalf("EnsureSession: %v", err)
+	}
+	if err := r.UploadVideo(ctx, "video", videoFile, 10); err != nil {
+		t.Fatalf("UploadVideo: %v", err)
+	}
+	if err := r.StreamExec(ctx, "video", map[string]string{"VIDEO_URL": "https://x"}, "print(1)"); err != nil {
+		t.Fatalf("StreamExec: %v", err)
+	}
+
+	outMD := filepath.Join(tmp, "output", "clip.transcript.md")
+	if err := r.Download(ctx, "video", "/content/video_transcript.txt", outMD); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+
+	eventsBytes, _ := os.ReadFile(logFile)
+	events := string(eventsBytes)
+	for _, want := range []string{
+		"COLAB:new --gpu L4 -s video",
+		"vid_part_000",
+		"vid_part_001",
+		"vid_part_002",
+		"--env VIDEO_URL=https://x",
+	} {
+		if !strings.Contains(events, want) {
+			t.Fatalf("missing %q in events:\n%s", want, events)
+		}
+	}
+	if _, err := os.Stat(outMD); err != nil {
+		t.Fatalf("expected downloaded file at %s: %v", outMD, err)
+	}
+}
+
+func TestStreamExecRemoteError(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "colab")
+	script := "#!/usr/bin/env bash\ncat >/dev/null\necho 'ERR|boom'\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	r := &Runner{ColabBin: bin, Bar: &ui.Bar{Out: &out, IsTTY: false}}
+	err := r.StreamExec(context.Background(), "llm", nil, "fail")
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("got err=%v, want boom", err)
+	}
+}
+
+func TestWaitHealth(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls < 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	r := &Runner{HTTPClient: srv.Client()}
+	if err := r.WaitHealth(context.Background(), srv.URL, 3); err != nil {
+		t.Fatalf("WaitHealth failed: %v", err)
+	}
+}

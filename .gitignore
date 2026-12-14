@@ -1,0 +1,12 @@
+video/
+output/
+testing/
+*.mp4
+*.mkv
+*.webm
+*.transcript.md
+.env
+*.conf
+/colab-ai
+__pycache__/
+*.pyc
