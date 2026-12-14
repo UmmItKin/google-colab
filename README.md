@@ -37,9 +37,9 @@ Edit `~/.config/colab-ai/config.env` (see [config.env.example](./config.env.exam
 - `CLAUDE_CODE_EFFORT_LEVEL`: `medium` (required by `plusIQ` templates)
 - Optional overrides: `LLM_MODEL_URL`, `LLM_CTX`, `VIDEO_MODEL_URL`, `VIDEO_MMPROJ_URL`, `WHISPER_MODEL`, `VIDEO_LANG`
 
-Cloudflare Zero Trust → Public Hostname:
-- **Service URL**: `http://127.0.0.1:18080` (must be `http://`, not `https://`; avoids Colab's port `8080`)
-- **Disable chunked encoding**: OFF (do not attach an interactive Access login wall)
+Cloudflare Zero Trust -> Public Hostname:
+- Service URL: `http://127.0.0.1:18080` (must be `http://`, not `https://`; avoids Colab's port `8080`)
+- Disable chunked encoding: OFF (do not attach an interactive Access login wall)
 
 ## Usage
 
