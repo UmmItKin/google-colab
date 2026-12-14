@@ -102,15 +102,19 @@ colab-ai llm --gpu L4 --oneshot
 
 *(開機期間若帶 `--drive` 會在首次掛載 Google Drive `/content/drive/MyDrive/colab-llm` 快取模型與執行檔；但因目前上游 `colab drivemount` 容易觸發 WebSocket 斷線，通常建議直接不加 `--drive`。)*
 
-### 模式 B：`video`（看影片畫面 OCR + 轉繁體逐字稿，session `video`）
+### 模式 B：`video`（看影片畫面 OCR + 轉逐字稿，session `video`）
 
-依序執行 `openai-whisper`（`turbo`）釋放顯存後，以 `ffmpeg` 抽取最多 16 張關鍵影格，再交給 `Qwen3.5-9B`（`Q4_K_M` + `mmproj-F16.gguf`）讀取畫面文字並彙整成繁體中文 Markdown 到 `./output/<檔名>.transcript.md`：
+依序執行 `openai-whisper`（預設 `turbo`）釋放顯存後，以 `ffmpeg` 抽取最多 16 張關鍵影格，再交給 Vision GGUF（預設 `Qwen3.5-9B Q4_K_M` + `mmproj-F16.gguf`）讀取畫面文字並彙整成 Markdown 到 `./output/<檔名>.transcript.md`：
 
 ```bash
 colab-ai video ./demo.mp4 --gpu L4 --oneshot
+colab-ai video ./demo.mp4 --whisper medium --lang English --oneshot
+colab-ai video ./demo.mp4 --model-url https://huggingface.co/.../model.gguf --mmproj-url https://huggingface.co/.../mmproj.gguf --oneshot
 colab-ai video "https://example.com/video-url" --oneshot
 colab-ai video ./demo.mp4 -o ./output/custom.md
 ```
+
+也可直接寫死在 `~/.config/colab-ai/config.env`（`LLM_MODEL_URL`、`LLM_CTX`、`VIDEO_MODEL_URL`、`VIDEO_MMPROJ_URL`、`WHISPER_MODEL`、`VIDEO_LANG`）。
 
 ### 停機與檢查
 

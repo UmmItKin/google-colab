@@ -35,6 +35,7 @@ Edit `~/.config/colab-ai/config.env` (see [config.env.example](./config.env.exam
 - `CLOUDFLARE_TUNNEL_TOKEN`: Cloudflare Tunnel token (runs inside the Colab VM only)
 - `ANTHROPIC_AUTH_TOKEN`: optional shared API key passed to `llama-server --api-key`
 - `CLAUDE_CODE_EFFORT_LEVEL`: `medium` (required by `plusIQ` templates)
+- Optional overrides: `LLM_MODEL_URL`, `LLM_CTX`, `VIDEO_MODEL_URL`, `VIDEO_MMPROJ_URL`, `WHISPER_MODEL`, `VIDEO_LANG`
 
 Cloudflare Zero Trust → Public Hostname:
 - **Service URL**: `http://127.0.0.1:18080` (must be `http://`, not `https://`; avoids Colab's port `8080`)
@@ -44,12 +45,13 @@ Cloudflare Zero Trust → Public Hostname:
 
 ```bash
 # 1. Start LLM + tunnel (session: llm) and attach Claude Code
-colab-ai llm                     # default T4; supports --gpu L4 / A100
+colab-ai llm                     # default T4; supports --gpu L4 / A100, --model-url, --ctx
 colab-ai claude
 colab-ai llm --gpu L4 --oneshot  # start -> claude -> stop on exit
 
 # 2. Video transcription + on-screen OCR to ./output/<name>.transcript.md (session: video)
 colab-ai video ./demo.mp4 --gpu L4 --oneshot
+colab-ai video ./demo.mp4 --whisper medium --lang English --oneshot
 colab-ai video "https://example.com/video-url" --oneshot
 
 # 3. Stop VMs
