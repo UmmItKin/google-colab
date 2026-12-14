@@ -98,6 +98,11 @@ colab-ai claude https://other.example.com  # 也可臨時指定其他網址
 
 # 或 one-shot：開機＋進度條 → 直接進 claude → 離開時自動停機
 colab-ai llm --gpu L4 --oneshot
+
+# 也可用 --ssh 免 Cloudflare（需先建立 ~/.ssh/id_ed25519，Colab 不收 id_rsa）
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
+colab-ai llm --ssh --gpu T4 --oneshot
+colab-ai video ./demo.mp4 --ssh --gpu L4 --oneshot
 ```
 
 *(開機期間若帶 `--drive` 會在首次掛載 Google Drive `/content/drive/MyDrive/colab-llm` 快取模型與執行檔；但因目前上游 `colab drivemount` 容易觸發 WebSocket 斷線，通常建議直接不加 `--drive`。)*

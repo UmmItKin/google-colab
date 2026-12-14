@@ -48,9 +48,11 @@ Cloudflare Zero Trust → Public Hostname:
 colab-ai llm                     # default T4; supports --gpu L4 / A100, --model-url, --ctx
 colab-ai claude
 colab-ai llm --gpu L4 --oneshot  # start -> claude -> stop on exit
+colab-ai llm --ssh --oneshot     # SSH port-forward to 127.0.0.1:18080 (no Cloudflare; needs ~/.ssh/id_ed25519)
 
 # 2. Video transcription + on-screen OCR to ./output/<name>.transcript.md (session: video)
 colab-ai video ./demo.mp4 --gpu L4 --oneshot
+colab-ai video ./demo.mp4 --ssh --gpu L4 --oneshot  # stream video via colab ssh
 colab-ai video ./demo.mp4 --whisper medium --lang English --oneshot
 colab-ai video "https://example.com/video-url" --oneshot
 
