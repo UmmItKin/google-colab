@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/UmmItKin/google-colab/internal/ui"
 )
@@ -182,5 +184,62 @@ func TestUploadVideoSSH(t *testing.T) {
 	got, _ := os.ReadFile(uploaded)
 	if string(got) != "video-bytes" {
 		t.Fatalf("uploaded = %q, want video-bytes", string(got))
+	}
+}
+
+func TestKeepAlivePingsAndReconnects(t *testing.T) {
+	tmp := t.TempDir()
+	logFile := filepath.Join(tmp, "events")
+	colabBin := filepath.Join(tmp, "colab")
+	stub := `#!/usr/bin/env bash
+echo "COLAB:$*" >> "` + logFile + `"
+if [ "$1" = "exec" ]; then cat >> "` + logFile + `"; fi
+`
+	if err := os.WriteFile(colabBin, []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var healthy atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var out bytes.Buffer
+	r := &Runner{ColabBin: colabBin, Bar: &ui.Bar{Out: &out, IsTTY: false}, HTTPClient: srv.Client()}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var reconnects atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.KeepAlive(ctx, "llm", srv.URL, 15*time.Millisecond, 15*time.Millisecond, func(context.Context) error {
+			reconnects.Add(1)
+			healthy.Store(true)
+			return nil
+		})
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		ev, _ := os.ReadFile(logFile)
+		if reconnects.Load() >= 1 && strings.Contains(string(ev), "COLAB:status -s llm") && strings.Contains(string(ev), "_ = 1") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	ev, _ := os.ReadFile(logFile)
+	if reconnects.Load() < 1 {
+		t.Fatalf("expected reconnect when /health failed")
+	}
+	if !strings.Contains(string(ev), "COLAB:status -s llm") || !strings.Contains(string(ev), "COLAB:exec -s llm") {
+		t.Fatalf("expected status and exec pings, got:\n%s", string(ev))
 	}
 }

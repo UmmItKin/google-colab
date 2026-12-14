@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/UmmItKin/google-colab/internal/colab"
 	"github.com/UmmItKin/google-colab/internal/ui"
@@ -226,5 +227,56 @@ esac
 	}
 	if strings.Contains(ev, "CLOUDFLARE_TUNNEL_TOKEN") {
 		t.Fatalf("did not expect CLOUDFLARE_TUNNEL_TOKEN in ssh mode:\n%s", ev)
+	}
+}
+
+func TestDispatchLLMKeepAliveOneshot(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	eventsFile := filepath.Join(tmp, "events")
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	confPath := filepath.Join(tmp, "config.env")
+	if err := os.WriteFile(confPath, []byte("ANTHROPIC_BASE_URL="+srv.URL+"\nANTHROPIC_MODEL=defiant-fable\nCLOUDFLARE_TUNNEL_TOKEN=tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COLAB_AI_CONFIG", confPath)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	origHealth, origPing := keepAliveHealthInterval, keepAlivePingInterval
+	keepAliveHealthInterval = 20 * time.Millisecond
+	keepAlivePingInterval = 20 * time.Millisecond
+	t.Cleanup(func() {
+		keepAliveHealthInterval = origHealth
+		keepAlivePingInterval = origPing
+	})
+
+	_ = os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/usr/bin/env bash\nsleep 0.15\necho \"CLAUDE:$*\" >> \""+eventsFile+"\"\n"), 0o755)
+	colabStub := `#!/usr/bin/env bash
+echo "COLAB:$*" >> "` + eventsFile + `"
+if [ "$1" = "exec" ]; then cat >> "` + eventsFile + `"; fi
+exit 0
+`
+	_ = os.WriteFile(filepath.Join(binDir, "colab"), []byte(colabStub), 0o755)
+
+	var out bytes.Buffer
+	bar := &ui.Bar{Out: &out, IsTTY: false}
+	runner := &colab.Runner{ColabBin: filepath.Join(binDir, "colab"), Bar: bar, HTTPClient: srv.Client(), Stdout: &out, Stderr: &out}
+
+	if err := dispatch(context.Background(), []string{"llm", "--keep-alive", "--oneshot", "--resume"}, runner, bar); err != nil {
+		t.Fatalf("dispatch llm --keep-alive failed: %v", err)
+	}
+	evBytes, _ := os.ReadFile(eventsFile)
+	ev := string(evBytes)
+	for _, want := range []string{"COLAB:status -s llm", "_ = 1", "CLAUDE:--resume", "COLAB:stop -s llm"} {
+		if !strings.Contains(ev, want) {
+			t.Fatalf("expected %q in events:\n%s", want, ev)
+		}
 	}
 }

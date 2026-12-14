@@ -10,7 +10,9 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/UmmItKin/google-colab/internal/colab"
 	"github.com/UmmItKin/google-colab/internal/config"
@@ -70,14 +72,18 @@ func dispatch(ctx context.Context, args []string, runner *colab.Runner, bar *ui.
 
 func printUsage() {
 	fmt.Fprintln(os.Stderr, `Usage:
-  colab-ai llm [--gpu T4|L4|G4|H100|A100] [--session llm] [--model-url URL] [--ctx 65536] [--ssh] [--oneshot] [--drive] [claude flags...]
+  colab-ai llm [--gpu T4|L4|G4|H100|A100] [--session llm] [--model-url URL] [--ctx 65536] [--ssh] [--keep-alive] [--oneshot] [--drive] [claude flags...]
   colab-ai claude [https://...|http://127.0.0.1:18080] [claude args...]
   colab-ai video <file|url> [--gpu T4|L4|G4|H100|A100] [--session video] [--model-url URL] [--mmproj-url URL] [--whisper turbo] [--lang "..."] [-o output/name.transcript.md] [--ssh] [--oneshot] [--drive]
   colab-ai stop [--session llm] [--all]
   colab-ai init`)
 }
 
-var sshLocalPort = 18080
+var (
+	sshLocalPort            = 18080
+	keepAliveHealthInterval = 30 * time.Second
+	keepAlivePingInterval   = 4 * time.Minute
+)
 
 func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Bar) error {
 	fs := flag.NewFlagSet("llm", flag.ContinueOnError)
@@ -88,9 +94,10 @@ func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Ba
 	oneshot := fs.Bool("oneshot", false, "Open claude and stop session on exit")
 	drive := fs.Bool("drive", false, "Mount Google Drive cache")
 	sshMode := fs.Bool("ssh", false, "Tunnel via colab ssh instead of Cloudflare")
+	keepAlive := fs.Bool("keep-alive", false, "Periodically ping Colab session and /health")
 
 	valueFlags := map[string]bool{"gpu": true, "session": true, "model-url": true, "ctx": true}
-	boolFlags := map[string]bool{"oneshot": true, "drive": true, "ssh": true, "h": true, "help": true}
+	boolFlags := map[string]bool{"oneshot": true, "drive": true, "ssh": true, "keep-alive": true, "h": true, "help": true}
 	known, claudeArgs := splitKnownFlags(args, valueFlags, boolFlags)
 	if err := fs.Parse(known); err != nil {
 		return err
@@ -136,6 +143,7 @@ func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Ba
 	}
 
 	var tun *colab.Tunnel
+	var tunMu sync.Mutex
 	if runner.CheckHealth(ctx, cfg.BaseURL) {
 		bar.Draw(100, "Already up at "+cfg.BaseURL)
 		bar.Newline()
@@ -163,7 +171,12 @@ func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Ba
 			if err != nil {
 				return err
 			}
-			defer tun.Stop()
+			defer func() {
+				tunMu.Lock()
+				t := tun
+				tunMu.Unlock()
+				t.Stop()
+			}()
 		} else if err := runner.WaitHealth(ctx, cfg.BaseURL, 15); err != nil {
 			return err
 		}
@@ -171,8 +184,40 @@ func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Ba
 		bar.Newline()
 	}
 
+	var reconnect func(context.Context) error
+	if *sshMode && tun != nil {
+		reconnect = func(rctx context.Context) error {
+			tunMu.Lock()
+			old := tun
+			tun = nil
+			tunMu.Unlock()
+			old.Stop()
+			if err := runner.PingSession(rctx, *session); err != nil {
+				return err
+			}
+			next, err := runner.StartSSHTunnel(rctx, *session, sshLocalPort, 18080, privKey, pubKey)
+			if err != nil {
+				return err
+			}
+			tunMu.Lock()
+			tun = next
+			tunMu.Unlock()
+			return nil
+		}
+	}
+
 	if *oneshot {
+		if *keepAlive {
+			kaCtx, cancelKA := context.WithCancel(ctx)
+			defer cancelKA()
+			go runner.KeepAlive(kaCtx, *session, cfg.BaseURL, keepAliveHealthInterval, keepAlivePingInterval, reconnect)
+		}
 		return execClaude(ctx, cfg, claudeArgs)
+	}
+	if *keepAlive {
+		bar.OK("Keep-alive active for "+cfg.BaseURL, "other terminal: colab-ai claude "+cfg.BaseURL+" (Ctrl+C to stop)")
+		runner.KeepAlive(ctx, *session, cfg.BaseURL, keepAliveHealthInterval, keepAlivePingInterval, reconnect)
+		return nil
 	}
 	if tun != nil {
 		bar.OK("Tunnel ready at "+cfg.BaseURL, "other terminal: colab-ai claude "+cfg.BaseURL+" (Ctrl+C to close)")

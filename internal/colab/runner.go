@@ -385,6 +385,49 @@ func (t *Tunnel) Wait() error {
 	return <-t.done
 }
 
+// PingSession refreshes Colab proxy credentials and runs a no-op kernel ping to reset idle timers.
+func (r *Runner) PingSession(ctx context.Context, session string) error {
+	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	if err := exec.CommandContext(pctx, r.bin(), "status", "-s", session).Run(); err != nil {
+		return fmt.Errorf("session %s is not active: %w", session, err)
+	}
+	cmd := exec.CommandContext(pctx, r.bin(), "exec", "-s", session)
+	cmd.Stdin = strings.NewReader("_ = 1\n")
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("keep-alive ping failed: %w", err)
+	}
+	return nil
+}
+
+// KeepAlive periodically probes baseURL/health (calling reconnect on failure) and pings session until ctx cancels.
+func (r *Runner) KeepAlive(ctx context.Context, session, baseURL string, healthEvery, pingEvery time.Duration, reconnect func(context.Context) error) {
+	if healthEvery <= 0 {
+		healthEvery = 30 * time.Second
+	}
+	if pingEvery <= 0 {
+		pingEvery = 4 * time.Minute
+	}
+	healthTick := time.NewTicker(healthEvery)
+	pingTick := time.NewTicker(pingEvery)
+	defer healthTick.Stop()
+	defer pingTick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-healthTick.C:
+			if !r.CheckHealth(ctx, baseURL) && reconnect != nil {
+				_ = reconnect(ctx)
+			}
+		case <-pingTick.C:
+			_ = r.PingSession(ctx, session)
+		}
+	}
+}
+
 // StartSSHTunnel opens an OpenSSH local port-forward via `colab ssh --proxy-mode` and waits for /health.
 func (r *Runner) StartSSHTunnel(ctx context.Context, session string, localPort, remotePort int, privKeyPath, pubKeyPath string) (*Tunnel, error) {
 	colabPath, err := exec.LookPath(r.bin())
