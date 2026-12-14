@@ -93,6 +93,7 @@ colab-ai llm --gpu L4 --oneshot
 # 也可用 --ssh 免 Cloudflare（需先建立 ~/.ssh/id_ed25519，Colab 不收 id_rsa）
 ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
 colab-ai llm --ssh --gpu T4 --oneshot
+colab-ai llm --ssh --keep-alive --gpu T4 --oneshot  # 定期 ping kernel 保活，並在 SSH tunnel 斷線時自動重連
 colab-ai video ./demo.mp4 --ssh --gpu L4 --oneshot
 ```
 

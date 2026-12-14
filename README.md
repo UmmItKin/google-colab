@@ -49,6 +49,7 @@ colab-ai llm                     # default T4; supports --gpu L4 / A100, --model
 colab-ai claude
 colab-ai llm --gpu L4 --oneshot  # start -> claude -> stop on exit
 colab-ai llm --ssh --oneshot     # SSH port-forward to 127.0.0.1:18080 (no Cloudflare; needs ~/.ssh/id_ed25519)
+colab-ai llm --ssh --keep-alive --oneshot  # also ping Colab kernel and auto-reconnect SSH tunnel on drop
 
 # 2. Video transcription + on-screen OCR to ./output/<name>.transcript.md (session: video)
 colab-ai video ./demo.mp4 --gpu L4 --oneshot
