@@ -307,3 +307,147 @@ func (r *Runner) StopAll() error {
 	cmd.Stderr = r.Stderr
 	return cmd.Run()
 }
+
+// FindSSHKey returns the first ed25519 or ecdsa keypair paths found in sshDir (default ~/.ssh).
+func FindSSHKey(sshDir string) (privPath, pubPath string, err error) {
+	if sshDir == "" {
+		home, herr := os.UserHomeDir()
+		if herr != nil {
+			return "", "", herr
+		}
+		sshDir = filepath.Join(home, ".ssh")
+	}
+	for _, pubName := range []string{"id_ed25519.pub", "id_ecdsa.pub"} {
+		cand := filepath.Join(sshDir, pubName)
+		if _, statErr := os.Stat(cand); statErr == nil {
+			priv := strings.TrimSuffix(cand, ".pub")
+			if _, pErr := os.Stat(priv); pErr != nil {
+				priv = ""
+			}
+			return priv, cand, nil
+		}
+	}
+	return "", "", errors.New("no ed25519/ecdsa key in ~/.ssh; run: ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519")
+}
+
+// UploadVideoSSH streams localPath directly to /content/input_video over `colab ssh`.
+func (r *Runner) UploadVideoSSH(ctx context.Context, session, localPath, pubKeyPath string) error {
+	info, err := os.Stat(localPath)
+	if err != nil {
+		return fmt.Errorf("video file not found: %s", localPath)
+	}
+	totalMiB := (info.Size() + 1048575) / 1048576
+	r.Bar.Draw(14, fmt.Sprintf("Streaming video via SSH (%d MiB)...", totalMiB))
+
+	f, err := os.Open(localPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	args := []string{"ssh", "-s", session}
+	if pubKeyPath != "" {
+		args = append(args, "-i", pubKeyPath)
+	}
+	args = append(args, "--", "cat > /content/input_video")
+
+	cmd := exec.CommandContext(ctx, r.bin(), args...)
+	cmd.Stdin = f
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("ssh video upload failed: %s", strings.TrimSpace(out.String()))
+	}
+	return nil
+}
+
+// Tunnel holds a running OpenSSH port-forward process.
+type Tunnel struct {
+	cmd  *exec.Cmd
+	done chan error
+}
+
+// Stop terminates the SSH tunnel process and waits for it to exit.
+func (t *Tunnel) Stop() {
+	if t == nil || t.cmd == nil || t.cmd.Process == nil {
+		return
+	}
+	_ = t.cmd.Process.Kill()
+	<-t.done
+}
+
+// Wait blocks until the SSH tunnel exits.
+func (t *Tunnel) Wait() error {
+	if t == nil {
+		return nil
+	}
+	return <-t.done
+}
+
+// StartSSHTunnel opens an OpenSSH local port-forward via `colab ssh --proxy-mode` and waits for /health.
+func (r *Runner) StartSSHTunnel(ctx context.Context, session string, localPort, remotePort int, privKeyPath, pubKeyPath string) (*Tunnel, error) {
+	colabPath, err := exec.LookPath(r.bin())
+	if err != nil {
+		colabPath = r.bin()
+	}
+
+	proxyCmd := fmt.Sprintf("%s ssh --proxy-mode -s %s", shellQuote(colabPath), shellQuote(session))
+	if pubKeyPath != "" {
+		proxyCmd += " -i " + shellQuote(pubKeyPath)
+	}
+
+	args := []string{
+		"-N",
+		"-L", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", localPort, remotePort),
+		"-o", "ProxyCommand=" + proxyCmd,
+		"-o", "StrictHostKeyChecking=no",
+		"-o", "UserKnownHostsFile=/dev/null",
+		"-o", "ControlMaster=no",
+		"-o", "ControlPath=none",
+		"-o", "ExitOnForwardFailure=yes",
+		"-o", "ServerAliveInterval=30",
+		"-o", "LogLevel=ERROR",
+	}
+	if privKeyPath != "" {
+		args = append(args, "-i", privKeyPath)
+	}
+	args = append(args, "root@colab-runtime")
+
+	cmd := exec.CommandContext(ctx, "ssh", args...)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("failed to start ssh tunnel: %w", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	localURL := fmt.Sprintf("http://127.0.0.1:%d", localPort)
+	for i := 0; i < 20; i++ {
+		if r.CheckHealth(ctx, localURL) {
+			return &Tunnel{cmd: cmd, done: done}, nil
+		}
+		select {
+		case waitErr := <-done:
+			msg := strings.TrimSpace(errBuf.String())
+			if msg != "" {
+				return nil, fmt.Errorf("ssh tunnel failed: %s", msg)
+			}
+			return nil, fmt.Errorf("ssh tunnel exited: %w", waitErr)
+		case <-ctx.Done():
+			_ = cmd.Process.Kill()
+			<-done
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	_ = cmd.Process.Kill()
+	<-done
+	return nil, fmt.Errorf("timed out waiting for ssh tunnel on %s", localURL)
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}

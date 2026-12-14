@@ -70,12 +70,14 @@ func dispatch(ctx context.Context, args []string, runner *colab.Runner, bar *ui.
 
 func printUsage() {
 	fmt.Fprintln(os.Stderr, `Usage:
-  colab-ai llm [--gpu T4|L4|G4|H100|A100] [--session llm] [--model-url URL] [--ctx 65536] [--oneshot] [--drive] [claude flags...]
-  colab-ai claude [https://...] [claude args...]
-  colab-ai video <file|url> [--gpu T4|L4|G4|H100|A100] [--session video] [--model-url URL] [--mmproj-url URL] [--whisper turbo] [--lang "..."] [-o output/name.transcript.md] [--oneshot] [--drive]
+  colab-ai llm [--gpu T4|L4|G4|H100|A100] [--session llm] [--model-url URL] [--ctx 65536] [--ssh] [--oneshot] [--drive] [claude flags...]
+  colab-ai claude [https://...|http://127.0.0.1:18080] [claude args...]
+  colab-ai video <file|url> [--gpu T4|L4|G4|H100|A100] [--session video] [--model-url URL] [--mmproj-url URL] [--whisper turbo] [--lang "..."] [-o output/name.transcript.md] [--ssh] [--oneshot] [--drive]
   colab-ai stop [--session llm] [--all]
   colab-ai init`)
 }
+
+var sshLocalPort = 18080
 
 func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Bar) error {
 	fs := flag.NewFlagSet("llm", flag.ContinueOnError)
@@ -85,9 +87,10 @@ func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Ba
 	ctxSize := fs.String("ctx", "", "Override llama-server context size")
 	oneshot := fs.Bool("oneshot", false, "Open claude and stop session on exit")
 	drive := fs.Bool("drive", false, "Mount Google Drive cache")
+	sshMode := fs.Bool("ssh", false, "Tunnel via colab ssh instead of Cloudflare")
 
 	valueFlags := map[string]bool{"gpu": true, "session": true, "model-url": true, "ctx": true}
-	boolFlags := map[string]bool{"oneshot": true, "drive": true, "h": true, "help": true}
+	boolFlags := map[string]bool{"oneshot": true, "drive": true, "ssh": true, "h": true, "help": true}
 	known, claudeArgs := splitKnownFlags(args, valueFlags, boolFlags)
 	if err := fs.Parse(known); err != nil {
 		return err
@@ -99,11 +102,28 @@ func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Ba
 		return err
 	}
 
+	var privKey, pubKey string
+	if *sshMode {
+		var err error
+		privKey, pubKey, err = colab.FindSSHKey("")
+		if err != nil {
+			return err
+		}
+	}
+
 	cfg, err := config.Load(config.DefaultPath())
 	if err != nil {
 		return err
 	}
-	if err := cfg.ValidateLLM(); err != nil {
+	if *sshMode {
+		localURL := fmt.Sprintf("http://127.0.0.1:%d", sshLocalPort)
+		cfg.BaseURL = localURL
+		cfg.Vars["ANTHROPIC_BASE_URL"] = localURL
+		if cfg.Model == "" {
+			cfg.Model = "defiant-fable"
+			cfg.Vars["ANTHROPIC_MODEL"] = cfg.Model
+		}
+	} else if err := cfg.ValidateLLM(); err != nil {
 		return err
 	}
 
@@ -115,6 +135,7 @@ func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Ba
 		}()
 	}
 
+	var tun *colab.Tunnel
 	if runner.CheckHealth(ctx, cfg.BaseURL) {
 		bar.Draw(100, "Already up at "+cfg.BaseURL)
 		bar.Newline()
@@ -123,16 +144,27 @@ func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Ba
 			return err
 		}
 		envs := map[string]string{
-			"CLOUDFLARE_TUNNEL_TOKEN": cfg.CloudflareToken,
-			"LLAMA_API_KEY":           cfg.AuthToken,
-			"LLM_MODEL_URL":           firstNonEmpty(*modelURL, cfg.LLMModelURL),
-			"LLM_ALIAS":               cfg.Model,
-			"LLM_CTX":                 firstNonEmpty(*ctxSize, cfg.LLMCtx),
+			"LLAMA_API_KEY": cfg.AuthToken,
+			"LLM_MODEL_URL": firstNonEmpty(*modelURL, cfg.LLMModelURL),
+			"LLM_ALIAS":     cfg.Model,
+			"LLM_CTX":       firstNonEmpty(*ctxSize, cfg.LLMCtx),
+		}
+		if *sshMode {
+			envs["SSH_MODE"] = "1"
+		} else {
+			envs["CLOUDFLARE_TUNNEL_TOKEN"] = cfg.CloudflareToken
 		}
 		if err := runner.StreamExec(ctx, *session, envs, remote.ServePy); err != nil {
 			return err
 		}
-		if err := runner.WaitHealth(ctx, cfg.BaseURL, 15); err != nil {
+		if *sshMode {
+			bar.Draw(99, "Opening SSH port forward...")
+			tun, err = runner.StartSSHTunnel(ctx, *session, sshLocalPort, 18080, privKey, pubKey)
+			if err != nil {
+				return err
+			}
+			defer tun.Stop()
+		} else if err := runner.WaitHealth(ctx, cfg.BaseURL, 15); err != nil {
 			return err
 		}
 		bar.Draw(100, "Ready at "+cfg.BaseURL)
@@ -141,6 +173,21 @@ func runLLM(ctx context.Context, args []string, runner *colab.Runner, bar *ui.Ba
 
 	if *oneshot {
 		return execClaude(ctx, cfg, claudeArgs)
+	}
+	if tun != nil {
+		bar.OK("Tunnel ready at "+cfg.BaseURL, "other terminal: colab-ai claude "+cfg.BaseURL+" (Ctrl+C to close)")
+		errCh := make(chan error, 1)
+		go func() { errCh <- tun.Wait() }()
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-errCh:
+			return err
+		}
+	}
+	if *sshMode {
+		bar.OK("Run colab-ai claude "+cfg.BaseURL, "stop later: colab-ai stop --session "+*session)
+		return nil
 	}
 	bar.OK("Run colab-ai claude", "stop later: colab-ai stop --session "+*session)
 	return nil
@@ -151,7 +198,7 @@ func runClaude(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(args) > 0 && strings.HasPrefix(args[0], "https://") {
+	if len(args) > 0 && config.IsSupportedBaseURL(args[0]) {
 		cfg.BaseURL = strings.TrimRight(args[0], "/")
 		cfg.Vars["ANTHROPIC_BASE_URL"] = cfg.BaseURL
 		args = args[1:]
@@ -185,6 +232,7 @@ func runVideo(ctx context.Context, args []string, runner *colab.Runner, bar *ui.
 	outPath := fs.String("o", "", "Output Markdown path (default: output/<name>.transcript.md)")
 	oneshot := fs.Bool("oneshot", false, "Stop session on exit")
 	drive := fs.Bool("drive", false, "Mount Google Drive cache")
+	sshMode := fs.Bool("ssh", false, "Upload video via colab ssh instead of chunked upload")
 
 	valueFlags := map[string]bool{
 		"--gpu": true, "--session": true, "--model-url": true,
@@ -200,6 +248,15 @@ func runVideo(ctx context.Context, args []string, runner *colab.Runner, bar *ui.
 		return errors.New("video requires <file|url>")
 	}
 	src := fs.Arg(0)
+
+	var pubKey string
+	if *sshMode {
+		var err error
+		_, pubKey, err = colab.FindSSHKey("")
+		if err != nil {
+			return err
+		}
+	}
 
 	cfg, err := config.Load(config.DefaultPath())
 	if err != nil {
@@ -242,6 +299,10 @@ func runVideo(ctx context.Context, args []string, runner *colab.Runner, bar *ui.
 	}
 	if isURL {
 		envs["VIDEO_URL"] = src
+	} else if *sshMode {
+		if err := runner.UploadVideoSSH(ctx, *session, src, pubKey); err != nil {
+			return err
+		}
 	} else {
 		if err := runner.UploadVideo(ctx, *session, src, colab.DefaultChunkBytes); err != nil {
 			return err

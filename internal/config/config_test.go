@@ -40,6 +40,11 @@ UNKNOWN_SECRET=should-not-leak
 		t.Fatalf("ValidateClaude unexpected err: %v", err)
 	}
 
+	localCfg := Config{BaseURL: "http://127.0.0.1:18080", Model: "defiant-fable"}
+	if err := localCfg.ValidateClaude(); err != nil {
+		t.Fatalf("ValidateClaude local http unexpected err: %v", err)
+	}
+
 	envList := cfg.EnvForClaude([]string{"PATH=/usr/bin", "ANTHROPIC_API_KEY=leak"})
 	envMap := map[string]string{}
 	for _, e := range envList {

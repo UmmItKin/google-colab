@@ -170,6 +170,14 @@ func (c *Config) set(k, v string) {
 	}
 }
 
+// IsSupportedBaseURL returns true for https:// URLs and local loopback http:// URLs.
+func IsSupportedBaseURL(u string) bool {
+	if strings.HasPrefix(u, "https://") && len(u) > len("https://") {
+		return true
+	}
+	return strings.HasPrefix(u, "http://127.0.0.1") || strings.HasPrefix(u, "http://localhost")
+}
+
 // ValidateLLM ensures settings required to provision the LLM server and tunnel exist.
 func (c Config) ValidateLLM() error {
 	if !strings.HasPrefix(c.BaseURL, "https://") || len(c.BaseURL) <= len("https://") {
@@ -183,8 +191,8 @@ func (c Config) ValidateLLM() error {
 
 // ValidateClaude ensures settings required to launch Claude Code exist.
 func (c Config) ValidateClaude() error {
-	if !strings.HasPrefix(c.BaseURL, "https://") || len(c.BaseURL) <= len("https://") {
-		return fmt.Errorf("ANTHROPIC_BASE_URL must start with https:// (%s)", c.Path)
+	if !IsSupportedBaseURL(c.BaseURL) {
+		return fmt.Errorf("ANTHROPIC_BASE_URL must start with https:// or http://127.0.0.1 (%s)", c.Path)
 	}
 	if c.Model == "" {
 		return fmt.Errorf("ANTHROPIC_MODEL is empty (%s)", c.Path)

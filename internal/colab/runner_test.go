@@ -136,3 +136,51 @@ func TestWaitHealth(t *testing.T) {
 		t.Fatalf("WaitHealth failed: %v", err)
 	}
 }
+
+func TestFindSSHKeyRejectsRSAOnly(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "id_rsa.pub"), []byte("ssh-rsa AAAA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := FindSSHKey(dir); err == nil {
+		t.Fatal("expected error when only id_rsa.pub exists")
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "id_ed25519"), []byte("priv"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "id_ed25519.pub"), []byte("ssh-ed25519 AAAA"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	priv, pub, err := FindSSHKey(dir)
+	if err != nil {
+		t.Fatalf("FindSSHKey unexpected error: %v", err)
+	}
+	if !strings.HasSuffix(priv, "id_ed25519") || !strings.HasSuffix(pub, "id_ed25519.pub") {
+		t.Fatalf("got (%q, %q)", priv, pub)
+	}
+}
+
+func TestUploadVideoSSH(t *testing.T) {
+	tmp := t.TempDir()
+	uploaded := filepath.Join(tmp, "remote_video")
+	colabBin := filepath.Join(tmp, "colab")
+	script := "#!/usr/bin/env bash\ncat > \"" + uploaded + "\"\n"
+	if err := os.WriteFile(colabBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(tmp, "in.mp4")
+	if err := os.WriteFile(src, []byte("video-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	r := &Runner{ColabBin: colabBin, Bar: &ui.Bar{Out: &out, IsTTY: false}}
+	if err := r.UploadVideoSSH(context.Background(), "video", src, ""); err != nil {
+		t.Fatalf("UploadVideoSSH failed: %v", err)
+	}
+	got, _ := os.ReadFile(uploaded)
+	if string(got) != "video-bytes" {
+		t.Fatalf("uploaded = %q, want video-bytes", string(got))
+	}
+}

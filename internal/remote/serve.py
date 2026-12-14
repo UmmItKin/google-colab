@@ -75,7 +75,8 @@ if not os.access(f'{LLAMA_DIR}/llama-server', os.X_OK):
         if use_drive:
             shutil.copytree(LLAMA_DIR, f'{DRIVE_DIR}/llama', dirs_exist_ok=True)
 
-if subprocess.call(['which', 'cloudflared'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
+ssh_mode = os.environ.get('SSH_MODE') == '1'
+if not ssh_mode and subprocess.call(['which', 'cloudflared'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) != 0:
     if use_drive and os.access(f'{DRIVE_DIR}/cloudflared', os.X_OK):
         shutil.copy2(f'{DRIVE_DIR}/cloudflared', '/usr/local/bin/cloudflared')
     else:
@@ -139,21 +140,24 @@ for i in range(150):
 else:
     die_remote('Timed out waiting for llama-server /health')
 
-emit(95, 'Connecting cloudflared tunnel...')
-cf_log = open('/tmp/cf.log', 'wb')
-cf = subprocess.Popen(
-    ['/usr/local/bin/cloudflared', 'tunnel', '--no-autoupdate', 'run', '--token', os.environ['CLOUDFLARE_TUNNEL_TOKEN']],
-    stdin=subprocess.DEVNULL, stdout=cf_log, stderr=subprocess.STDOUT, start_new_session=True,
-)
-for i in range(30):
-    if cf.poll() is not None:
-        die_remote(open('/tmp/cf.log', 'rb').read().decode('utf-8', 'replace')[-600:])
-    data = open('/tmp/cf.log', 'rb').read().decode('utf-8', 'replace') if os.path.exists('/tmp/cf.log') else ''
-    if 'Registered tunnel connection' in data:
-        break
-    emit(95 + min(4, i // 3), 'Registering Cloudflare edge tunnel...')
-    time.sleep(1)
+if ssh_mode:
+    emit(99, 'Opening SSH port forward...')
 else:
-    die_remote('Timed out waiting for cloudflared tunnel registration')
+    emit(95, 'Connecting cloudflared tunnel...')
+    cf_log = open('/tmp/cf.log', 'wb')
+    cf = subprocess.Popen(
+        ['/usr/local/bin/cloudflared', 'tunnel', '--no-autoupdate', 'run', '--token', os.environ['CLOUDFLARE_TUNNEL_TOKEN']],
+        stdin=subprocess.DEVNULL, stdout=cf_log, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+    for i in range(30):
+        if cf.poll() is not None:
+            die_remote(open('/tmp/cf.log', 'rb').read().decode('utf-8', 'replace')[-600:])
+        data = open('/tmp/cf.log', 'rb').read().decode('utf-8', 'replace') if os.path.exists('/tmp/cf.log') else ''
+        if 'Registered tunnel connection' in data:
+            break
+        emit(95 + min(4, i // 3), 'Registering Cloudflare edge tunnel...')
+        time.sleep(1)
+    else:
+        die_remote('Timed out waiting for cloudflared tunnel registration')
 
-emit(99, 'Verifying public HTTPS endpoint...')
+    emit(99, 'Verifying public HTTPS endpoint...')

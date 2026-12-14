@@ -5,8 +5,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -127,5 +129,102 @@ esac
 		if !strings.Contains(string(ev), want) {
 			t.Fatalf("expected %q in events, got %q", want, string(ev))
 		}
+	}
+}
+
+func TestDispatchLLMSSHRequiresEd25519Key(t *testing.T) {
+	tmp := t.TempDir()
+	sshDir := filepath.Join(tmp, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(sshDir, "id_rsa"), []byte("priv"), 0o600)
+	_ = os.WriteFile(filepath.Join(sshDir, "id_rsa.pub"), []byte("ssh-rsa AAAA"), 0o644)
+	t.Setenv("HOME", tmp)
+
+	eventsFile := filepath.Join(tmp, "events")
+	colabBin := filepath.Join(tmp, "colab")
+	_ = os.WriteFile(colabBin, []byte("#!/usr/bin/env bash\necho \"$*\" >> \""+eventsFile+"\"\n"), 0o755)
+
+	var out bytes.Buffer
+	bar := &ui.Bar{Out: &out, IsTTY: false}
+	runner := &colab.Runner{ColabBin: colabBin, Bar: bar, Stdout: &out, Stderr: &out}
+
+	err := dispatch(context.Background(), []string{"llm", "--ssh", "--oneshot"}, runner, bar)
+	if err == nil || !strings.Contains(err.Error(), "id_ed25519") {
+		t.Fatalf("expected id_ed25519 guidance error, got %v", err)
+	}
+	if _, statErr := os.Stat(eventsFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected fail-fast before calling colab")
+	}
+}
+
+func TestDispatchLLMSSHResumeOneshot(t *testing.T) {
+	tmp := t.TempDir()
+	sshDir := filepath.Join(tmp, ".ssh")
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(sshDir, "id_ed25519"), []byte("priv"), 0o600)
+	_ = os.WriteFile(filepath.Join(sshDir, "id_ed25519.pub"), []byte("ssh-ed25519 AAAA"), 0o644)
+	t.Setenv("HOME", tmp)
+	t.Setenv("COLAB_AI_CONFIG", filepath.Join(tmp, "missing.env"))
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	sshReady := filepath.Join(tmp, "ssh_ready")
+	eventsFile := filepath.Join(tmp, "events")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := os.Stat(sshReady); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+	origPort := sshLocalPort
+	sshLocalPort = port
+	t.Cleanup(func() { sshLocalPort = origPort })
+
+	_ = os.WriteFile(filepath.Join(binDir, "ssh"), []byte("#!/usr/bin/env bash\necho \"SSH:$*\" >> \""+eventsFile+"\"\ntouch \""+sshReady+"\"\nsleep 10\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/usr/bin/env bash\necho \"CLAUDE:$ANTHROPIC_BASE_URL|$*\" >> \""+eventsFile+"\"\n"), 0o755)
+	colabStub := `#!/usr/bin/env bash
+echo "COLAB:$*" >> "` + eventsFile + `"
+case $1 in
+  sessions|new|stop) exit 0 ;;
+  status) exit 1 ;;
+  exec) cat >/dev/null; echo "BAR|99|OK"; exit 0 ;;
+esac
+`
+	_ = os.WriteFile(filepath.Join(binDir, "colab"), []byte(colabStub), 0o755)
+
+	var out bytes.Buffer
+	bar := &ui.Bar{Out: &out, IsTTY: false}
+	runner := &colab.Runner{ColabBin: filepath.Join(binDir, "colab"), Bar: bar, HTTPClient: srv.Client(), Stdout: &out, Stderr: &out}
+
+	if err := dispatch(context.Background(), []string{"llm", "--resume", "--ssh", "--gpu", "T4", "--oneshot"}, runner, bar); err != nil {
+		t.Fatalf("dispatch llm --ssh failed: %v", err)
+	}
+	evBytes, _ := os.ReadFile(eventsFile)
+	ev := string(evBytes)
+	for _, want := range []string{
+		"SSH_MODE=1",
+		"SSH:-N -L 127.0.0.1:",
+		"CLAUDE:" + srv.URL + "|--resume",
+		"COLAB:stop -s llm",
+	} {
+		if !strings.Contains(ev, want) {
+			t.Fatalf("expected %q in events:\n%s", want, ev)
+		}
+	}
+	if strings.Contains(ev, "CLOUDFLARE_TUNNEL_TOKEN") {
+		t.Fatalf("did not expect CLOUDFLARE_TUNNEL_TOKEN in ssh mode:\n%s", ev)
 	}
 }
